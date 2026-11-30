@@ -11225,8 +11225,1108 @@ else:
                                         st.warning("Campo responsável não encontrado.")
                         
             st.divider()
-                        
-            st.write(
-                                    "Total de registros após os filtros:",
-                                    len(dados_conclusao)
+
+            # ==========================================
+            # MEDIÇÃO - CONTROLE DE FATURAMENTO DO PROCESSO
+            # ==========================================
+
+            st.markdown("### 📐 Medição: Controle de Faturamento do Processo ")
+            st.markdown("**⏱️ Instrução Prazo (dias úteis):**")
+            st.markdown(
+                "🟢 Até 1 dia = **Dentro do Prazo**  |  🟡 2 dias = **Atenção**  |  "
+                "🟠 3 dias = **Alerta**  |  🔴 Mais de 3 dias = **Atraso**"
+            )
+
+            # Parte de dados_transito, que já tem aplicados os filtros da aba
+            # (período de abertura, planta, categoria e responsável).
+            dados_di = dados_aduaneira.copy()
+
+            colunas_obrigatorias_di = [
+                "data_entrega_planta", "data_faturado",
+            ]
+            faltantes_di = [
+                c for c in colunas_obrigatorias_di if c not in dados_di.columns
+            ]
+
+            if faltantes_di:
+                st.error("Colunas ausentes para esta medição: " + ", ".join(faltantes_di))
+
+            else:
+                # ------------------------------------------
+                # REGRAS FIXAS
+                # 1. Cancelamento vazio ou "0"
+                # 2. Excluir currentPhase = Conclusão
+                # 3. data_presenca_carga preenchida
+                # 4. data_registro_di_duimp vazia
+                # ------------------------------------------
+                cancelamento_di = (
+                    dados_di["cancelamento_de_processo"]
+                    .astype("string")
+                    .str.strip()
+                )
+
+                presenca_di = pd.to_datetime(
+                    dados_di["data_entrega_planta"], errors="coerce", utc=True
+                ).dt.tz_convert("America/Sao_Paulo").dt.tz_localize(None)
+
+                # IS NULL no BigQuery: o campo não pode ter valor nenhum
+                registro_di = dados_di["data_faturado"]
+
+                mascara_di = (
+                    cancelamento_di.isin(["", "0"])
+                    & status_di.notna()
+                    & presenca_di.notna()
+                    & registro_di.isna()
+                ).fillna(False)
+
+                dados_di = dados_di.loc[mascara_di].copy()
+
+                # Os LEFT JOINs repetem o mesmo processo em várias linhas.
+                # Aqui conta-se 1 linha por processo.
+                if "documentId" in dados_di.columns:
+                    dados_di = dados_di.drop_duplicates(subset="documentId").copy()
+
+                presenca_di = presenca_di.loc[dados_di.index]
+
+                # ------------------------------------------
+                # FILTROS DE REFERÊNCIA
+                # ------------------------------------------
+                col_cliente_di, col_pibernat_di = st.columns(2)
+
+                with col_cliente_di:
+                    filtro_cliente_di = st.multiselect(
+                        "Referência Cliente",
+                        sorted(
+                            dados_di["referencia_cliente"]
+                            .dropna().astype(str).unique().tolist()
+                        ),
+                        placeholder="Selecione uma referência",
+                        key="filtro_cliente_faturamneto_processo"
+                    )
+
+                with col_pibernat_di:
+                    filtro_pibernat_di = st.multiselect(
+                        "Referência Pibernat",
+                        sorted(
+                            dados_di["referencia_pibernat"]
+                            .dropna().astype(str).unique().tolist()
+                        ),
+                        placeholder="Selecione uma referência",
+                        key="filtro_pibernat_faturamneto_processo"
+                    )
+
+                if filtro_cliente_di:
+                    dados_di = dados_di.loc[
+                        dados_di["referencia_cliente"].astype(str).isin(filtro_cliente_di)
+                    ].copy()
+
+                if filtro_pibernat_di:
+                    dados_di = dados_di.loc[
+                        dados_di["referencia_pibernat"].astype(str).isin(filtro_pibernat_di)
+                    ].copy()
+
+                # ------------------------------------------
+                # MÉTRICA: DIAS ÚTEIS (presença da carga -> hoje)
+                # ------------------------------------------
+                hoje_di = pd.Timestamp.now(tz="America/Sao_Paulo").date()
+                datas_di = presenca_di.reindex(dados_di.index).dt.date
+
+                if not dados_di.empty:
+                    ano_min_di = min(min(datas_di).year, hoje_di.year)
+                    ano_max_di = max(max(datas_di).year, hoje_di.year)
+
+                    feriados_di = np.array(
+                        [
+                            np.datetime64(d, "D")
+                            for d in feriados_nacionais(ano_min_di, ano_max_di)
+                        ],
+                        dtype="datetime64[D]"
+                    )
+
+                    dias_di = np.busday_count(
+                        np.array(datas_di.tolist(), dtype="datetime64[D]"),
+                        np.datetime64(hoje_di, "D"),
+                        holidays=feriados_di
+                    )
+
+                    dados_di["Dias"] = pd.Series(
+                        dias_di, index=dados_di.index, dtype="int64"
+                    )
+                else:
+                    dados_di["Dias"] = pd.Series(
+                        dtype="int64", index=dados_di.index
+                    )
+
+                # ------------------------------------------
+                # MÉTRICA: FAROL
+                # ------------------------------------------
+                dados_di["Farol"] = "DENTRO DO PRAZO"
+                dados_di.loc[dados_di["Dias"] == 2, "Farol"] = "ATENÇÃO"
+                dados_di.loc[dados_di["Dias"] == 3, "Farol"] = "ALERTA"
+                dados_di.loc[dados_di["Dias"] > 3, "Farol"] = "ATRASO"
+
+                # ------------------------------------------
+                # GRÁFICO + QUANTIDADES
+                # ------------------------------------------
+                ordem_di = ["DENTRO DO PRAZO", "ATENÇÃO", "ALERTA", "ATRASO"]
+
+                cores_di = {
+                    "DENTRO DO PRAZO": "#22C55E",
+                    "ATENÇÃO": "#FACC15",
+                    "ALERTA": "#F97316",
+                    "ATRASO": "#EF0000"
+                }
+
+                icones_di = {
+                    "DENTRO DO PRAZO": "🟢",
+                    "ATENÇÃO": "🟡",
+                    "ALERTA": "🟠",
+                    "ATRASO": "🔴"
+                }
+
+                contagem_di = (
+                    dados_di["Farol"]
+                    .value_counts()
+                    .reindex(ordem_di, fill_value=0)
+                )
+                total_di = int(contagem_di.sum())
+
+                grafico_di, qtd_di, _ = st.columns([1.3, 1, 2])
+
+                with grafico_di:
+                    if total_di:
+                        ativos_di = contagem_di[contagem_di > 0]
+
+                        fig_di = go.Figure(
+                            go.Pie(
+                                labels=ativos_di.index.tolist(),
+                                values=ativos_di.values.tolist(),
+                                hole=0.6,
+                                sort=False,
+                                rotation=90,
+                                marker=dict(
+                                    colors=[cores_di[n] for n in ativos_di.index]
+                                ),
+                                textinfo="percent",
+                                textposition="auto",
+                                hovertemplate=(
+                                    "%{label}<br>Qtd: %{value}<br>"
+                                    "%{percent}<extra></extra>"
                                 )
+                            )
+                        )
+
+                        fig_di.update_layout(
+                            title=dict(
+                                text="<b>Percentual</b>",
+                                x=0.5,
+                                y=0.98,
+                                xanchor="center",
+                                yanchor="top",
+                                font=dict(size=14)
+                            ),
+                            showlegend=False,
+                            height=240,
+                            margin=dict(t=60, b=10, l=30, r=30),
+                            paper_bgcolor="rgba(0,0,0,0)",
+                            plot_bgcolor="rgba(0,0,0,0)"
+                        )
+
+                        st.plotly_chart(
+                            fig_di,
+                            use_container_width=True,
+                            key="grafico_faturamneto_processo"
+                        )
+                    else:
+                        st.info("Nenhum registro de Faturamento  pendente encontrado.")
+
+                with qtd_di:
+                    st.markdown("**Qtd**")
+                    st.markdown(f"## {total_di}")
+
+                    for nome_di, qtd_farol_di in contagem_di.items():
+                        if qtd_farol_di:
+                            st.markdown(
+                                f"{icones_di[nome_di]} **{nome_di}: {qtd_farol_di}**"
+                            )
+
+                # ------------------------------------------
+                # TABELA DETALHADA
+                # ------------------------------------------
+                colunas_di = [
+                    "currentPhase",
+                    "referencia_cliente",
+                    "referencia_pibernat",
+                    "responsavel",
+                    "planta_do_importador",
+                    "categoria",
+                    "nome_do_exportador",
+                    "modal",
+                    "data_entrega_planta",
+                    "data_faturado",
+                    "Dias",
+                    "Farol",
+                    "obsDescricao"
+                ]
+
+                existentes_di = [c for c in colunas_di if c in dados_di.columns]
+
+                tabela_di = dados_di[existentes_di].copy().rename(columns={
+                    "currentPhase": "Status",
+                    "referencia_cliente": "Referência Cliente",
+                    "referencia_pibernat": "Referência Pibernat",
+                    "responsavel": "Responsável",
+                    "planta_do_importador": "Planta",
+                    "categoria": "Categoria",
+                    "nome_do_exportador": "Exportador",
+                    "modal": "Modal",
+                    "data_entrega_planta": "Data Entrega na Planta",
+                    "data_faturado": "Data Faturado",
+                    "obsDescricao": "Observação"
+                })
+
+                for coluna_di in ["Data Entrega na Planta", "Data Faturado"]:
+                    if coluna_di in tabela_di.columns:
+                        tabela_di[coluna_di] = (
+                            pd.to_datetime(
+                                tabela_di[coluna_di], errors="coerce", utc=True
+                            )
+                            .dt.tz_convert("America/Sao_Paulo")
+                            .dt.strftime("%d/%m/%Y")
+                            .fillna("")
+                        )
+
+                st.dataframe(
+                    tabela_di.style.map(estilizar_farol, subset=["Farol"]),
+                    use_container_width=True,
+                    hide_index=True
+                )
+
+            # =========================================================
+            # MEDIÇÃO - CONTROLE DE CONCLUSÃO OPERACIONAL DO PROCESSO
+            # =========================================================
+
+            st.markdown("### 📐 Medição: Controle de Conclusão Operacional do Processo ")
+            st.markdown("**⏱️ Instrução Prazo (dias úteis):**")
+            st.markdown(
+                "🟢 Até 1 dia = **Dentro do Prazo**  |  🟡 2 dias = **Atenção**  |  "
+                "🟠 3 dias = **Alerta**  |  🔴 Mais de 3 dias = **Atraso**"
+            )
+
+            # Parte de dados_transito, que já tem aplicados os filtros da aba
+            # (período de abertura, planta, categoria e responsável).
+            dados_di = dados_aduaneira.copy()
+
+            colunas_obrigatorias_di = [
+                "data_entrega_planta", "REALIZACAO_ST0003_CONCL_OPERAC_PROCESSO",
+            ]
+            faltantes_di = [
+                c for c in colunas_obrigatorias_di if c not in dados_di.columns
+            ]
+
+            if faltantes_di:
+                st.error("Colunas ausentes para esta medição: " + ", ".join(faltantes_di))
+
+            else:
+                # ------------------------------------------
+                # REGRAS FIXAS
+                # 1. Cancelamento vazio ou "0"
+                # 2. Excluir currentPhase = Conclusão
+                # 3. data_presenca_carga preenchida
+                # 4. data_registro_di_duimp vazia
+                # ------------------------------------------
+                cancelamento_di = (
+                    dados_di["cancelamento_de_processo"]
+                    .astype("string")
+                    .str.strip()
+                )
+
+                presenca_di = pd.to_datetime(
+                    dados_di["data_entrega_planta"], errors="coerce", utc=True
+                ).dt.tz_convert("America/Sao_Paulo").dt.tz_localize(None)
+
+                # IS NULL no BigQuery: o campo não pode ter valor nenhum
+                registro_di = dados_di["REALIZACAO_ST0003_CONCL_OPERAC_PROCESSO"]
+
+                mascara_di = (
+                    cancelamento_di.isin(["", "0"])
+                    & status_di.notna()
+                    & presenca_di.notna()
+                    & registro_di.isna()
+                ).fillna(False)
+
+                dados_di = dados_di.loc[mascara_di].copy()
+
+                # Os LEFT JOINs repetem o mesmo processo em várias linhas.
+                # Aqui conta-se 1 linha por processo.
+                if "documentId" in dados_di.columns:
+                    dados_di = dados_di.drop_duplicates(subset="documentId").copy()
+
+                presenca_di = presenca_di.loc[dados_di.index]
+
+                # ------------------------------------------
+                # FILTROS DE REFERÊNCIA
+                # ------------------------------------------
+                col_cliente_di, col_pibernat_di = st.columns(2)
+
+                with col_cliente_di:
+                    filtro_cliente_di = st.multiselect(
+                        "Referência Cliente",
+                        sorted(
+                            dados_di["referencia_cliente"]
+                            .dropna().astype(str).unique().tolist()
+                        ),
+                        placeholder="Selecione uma referência",
+                        key="filtro_cliente_conclusão_faturamento_processo"
+                    )
+
+                with col_pibernat_di:
+                    filtro_pibernat_di = st.multiselect(
+                        "Referência Pibernat",
+                        sorted(
+                            dados_di["referencia_pibernat"]
+                            .dropna().astype(str).unique().tolist()
+                        ),
+                        placeholder="Selecione uma referência",
+                        key="filtro_pibernat_conclusão_faturamento_processo"
+                    )
+
+                if filtro_cliente_di:
+                    dados_di = dados_di.loc[
+                        dados_di["referencia_cliente"].astype(str).isin(filtro_cliente_di)
+                    ].copy()
+
+                if filtro_pibernat_di:
+                    dados_di = dados_di.loc[
+                        dados_di["referencia_pibernat"].astype(str).isin(filtro_pibernat_di)
+                    ].copy()
+
+                # ------------------------------------------
+                # MÉTRICA: DIAS ÚTEIS (presença da carga -> hoje)
+                # ------------------------------------------
+                hoje_di = pd.Timestamp.now(tz="America/Sao_Paulo").date()
+                datas_di = presenca_di.reindex(dados_di.index).dt.date
+
+                if not dados_di.empty:
+                    ano_min_di = min(min(datas_di).year, hoje_di.year)
+                    ano_max_di = max(max(datas_di).year, hoje_di.year)
+
+                    feriados_di = np.array(
+                        [
+                            np.datetime64(d, "D")
+                            for d in feriados_nacionais(ano_min_di, ano_max_di)
+                        ],
+                        dtype="datetime64[D]"
+                    )
+
+                    dias_di = np.busday_count(
+                        np.array(datas_di.tolist(), dtype="datetime64[D]"),
+                        np.datetime64(hoje_di, "D"),
+                        holidays=feriados_di
+                    )
+
+                    dados_di["Dias"] = pd.Series(
+                        dias_di, index=dados_di.index, dtype="int64"
+                    )
+                else:
+                    dados_di["Dias"] = pd.Series(
+                        dtype="int64", index=dados_di.index
+                    )
+
+                # ------------------------------------------
+                # MÉTRICA: FAROL
+                # ------------------------------------------
+                dados_di["Farol"] = "DENTRO DO PRAZO"
+                dados_di.loc[dados_di["Dias"] == 2, "Farol"] = "ATENÇÃO"
+                dados_di.loc[dados_di["Dias"] == 3, "Farol"] = "ALERTA"
+                dados_di.loc[dados_di["Dias"] > 3, "Farol"] = "ATRASO"
+
+                # ------------------------------------------
+                # GRÁFICO + QUANTIDADES
+                # ------------------------------------------
+                ordem_di = ["DENTRO DO PRAZO", "ATENÇÃO", "ALERTA", "ATRASO"]
+
+                cores_di = {
+                    "DENTRO DO PRAZO": "#22C55E",
+                    "ATENÇÃO": "#FACC15",
+                    "ALERTA": "#F97316",
+                    "ATRASO": "#EF0000"
+                }
+
+                icones_di = {
+                    "DENTRO DO PRAZO": "🟢",
+                    "ATENÇÃO": "🟡",
+                    "ALERTA": "🟠",
+                    "ATRASO": "🔴"
+                }
+
+                contagem_di = (
+                    dados_di["Farol"]
+                    .value_counts()
+                    .reindex(ordem_di, fill_value=0)
+                )
+                total_di = int(contagem_di.sum())
+
+                grafico_di, qtd_di, _ = st.columns([1.3, 1, 2])
+
+                with grafico_di:
+                    if total_di:
+                        ativos_di = contagem_di[contagem_di > 0]
+
+                        fig_di = go.Figure(
+                            go.Pie(
+                                labels=ativos_di.index.tolist(),
+                                values=ativos_di.values.tolist(),
+                                hole=0.6,
+                                sort=False,
+                                rotation=90,
+                                marker=dict(
+                                    colors=[cores_di[n] for n in ativos_di.index]
+                                ),
+                                textinfo="percent",
+                                textposition="auto",
+                                hovertemplate=(
+                                    "%{label}<br>Qtd: %{value}<br>"
+                                    "%{percent}<extra></extra>"
+                                )
+                            )
+                        )
+
+                        fig_di.update_layout(
+                            title=dict(
+                                text="<b>Percentual</b>",
+                                x=0.5,
+                                y=0.98,
+                                xanchor="center",
+                                yanchor="top",
+                                font=dict(size=14)
+                            ),
+                            showlegend=False,
+                            height=240,
+                            margin=dict(t=60, b=10, l=30, r=30),
+                            paper_bgcolor="rgba(0,0,0,0)",
+                            plot_bgcolor="rgba(0,0,0,0)"
+                        )
+
+                        st.plotly_chart(
+                            fig_di,
+                            use_container_width=True,
+                            key="grafico_conclusão_faturamento_processo"
+                        )
+                    else:
+                        st.info("Nenhum registro de Conclusão do Faturamento  pendente encontrado.")
+
+                with qtd_di:
+                    st.markdown("**Qtd**")
+                    st.markdown(f"## {total_di}")
+
+                    for nome_di, qtd_farol_di in contagem_di.items():
+                        if qtd_farol_di:
+                            st.markdown(
+                                f"{icones_di[nome_di]} **{nome_di}: {qtd_farol_di}**"
+                            )
+
+                # ------------------------------------------
+                # TABELA DETALHADA
+                # ------------------------------------------
+                colunas_di = [
+                    "currentPhase",
+                    "referencia_cliente",
+                    "referencia_pibernat",
+                    "responsavel",
+                    "planta_do_importador",
+                    "categoria",
+                    "nome_do_exportador",
+                    "modal",
+                    "data_entrega_planta",
+                    "conclusão_faturamento_processo",
+                    "Dias",
+                    "Farol",
+                    "obsDescricao"
+                ]
+
+                existentes_di = [c for c in colunas_di if c in dados_di.columns]
+
+                tabela_di = dados_di[existentes_di].copy().rename(columns={
+                    "currentPhase": "Status",
+                    "referencia_cliente": "Referência Cliente",
+                    "referencia_pibernat": "Referência Pibernat",
+                    "responsavel": "Responsável",
+                    "planta_do_importador": "Planta",
+                    "categoria": "Categoria",
+                    "nome_do_exportador": "Exportador",
+                    "modal": "Modal",
+                    "data_entrega_planta": "Data Entrega na Planta",
+                    "conclusão_faturamento_processo": "Data Conclusão do Faturamento do Processo",
+                    "obsDescricao": "Observação"
+                })
+
+                for coluna_di in ["Data Entrega na Planta", "Data Conclusão do Faturamento do Processo"]:
+                    if coluna_di in tabela_di.columns:
+                        tabela_di[coluna_di] = (
+                            pd.to_datetime(
+                                tabela_di[coluna_di], errors="coerce", utc=True
+                            )
+                            .dt.tz_convert("America/Sao_Paulo")
+                            .dt.strftime("%d/%m/%Y")
+                            .fillna("")
+                        )
+
+                st.dataframe(
+                    tabela_di.style.map(estilizar_farol, subset=["Farol"]),
+                    use_container_width=True,
+                    hide_index=True
+                )
+
+            # =============================================
+            # MEDIÇÃO - CONTROLE DE INICIO DO FATURAMENTO
+            # =============================================
+
+            st.markdown("### 📐 Medição: Controle de Inicío do Faturamento ")
+            st.markdown("**⏱️ Instrução Prazo (dias úteis):**")
+            st.markdown(
+                "🟢 Até 1 dia = **Dentro do Prazo**  |  🟡 2 dias = **Atenção**  |  "
+                "🟠 3 dias = **Alerta**  |  🔴 Mais de 3 dias = **Atraso**"
+            )
+
+            # Parte de dados_transito, que já tem aplicados os filtros da aba
+            # (período de abertura, planta, categoria e responsável).
+            dados_di = dados_aduaneira.copy()
+
+            colunas_obrigatorias_di = [
+                "REALIZACAO_ST0003_CONCL_OPERAC_PROCESSO", "REALIZACAO_ST0004_PROCESSO_EM_FATURAMENTO",
+            ]
+            faltantes_di = [
+                c for c in colunas_obrigatorias_di if c not in dados_di.columns
+            ]
+
+            if faltantes_di:
+                st.error("Colunas ausentes para esta medição: " + ", ".join(faltantes_di))
+
+            else:
+                # ------------------------------------------
+                # REGRAS FIXAS
+                # 1. Cancelamento vazio ou "0"
+                # 2. Excluir currentPhase = Conclusão
+                # 3. data_presenca_carga preenchida
+                # 4. data_registro_di_duimp vazia
+                # ------------------------------------------
+                cancelamento_di = (
+                    dados_di["cancelamento_de_processo"]
+                    .astype("string")
+                    .str.strip()
+                )
+
+                presenca_di = pd.to_datetime(
+                    dados_di["REALIZACAO_ST0003_CONCL_OPERAC_PROCESSO"], errors="coerce", utc=True
+                ).dt.tz_convert("America/Sao_Paulo").dt.tz_localize(None)
+
+                # IS NULL no BigQuery: o campo não pode ter valor nenhum
+                registro_di = dados_di["REALIZACAO_ST0004_PROCESSO_EM_FATURAMENTO"]
+
+                mascara_di = (
+                    cancelamento_di.isin(["", "0"])
+                    & status_di.notna()
+                    & presenca_di.notna()
+                    & registro_di.isna()
+                ).fillna(False)
+
+                dados_di = dados_di.loc[mascara_di].copy()
+
+                # Os LEFT JOINs repetem o mesmo processo em várias linhas.
+                # Aqui conta-se 1 linha por processo.
+                if "documentId" in dados_di.columns:
+                    dados_di = dados_di.drop_duplicates(subset="documentId").copy()
+
+                presenca_di = presenca_di.loc[dados_di.index]
+
+                # ------------------------------------------
+                # FILTROS DE REFERÊNCIA
+                # ------------------------------------------
+                col_cliente_di, col_pibernat_di = st.columns(2)
+
+                with col_cliente_di:
+                    filtro_cliente_di = st.multiselect(
+                        "Referência Cliente",
+                        sorted(
+                            dados_di["referencia_cliente"]
+                            .dropna().astype(str).unique().tolist()
+                        ),
+                        placeholder="Selecione uma referência",
+                        key="filtro_cliente_conclusão_inicio_faturamento"
+                    )
+
+                with col_pibernat_di:
+                    filtro_pibernat_di = st.multiselect(
+                        "Referência Pibernat",
+                        sorted(
+                            dados_di["referencia_pibernat"]
+                            .dropna().astype(str).unique().tolist()
+                        ),
+                        placeholder="Selecione uma referência",
+                        key="filtro_pibernat_conclusão_inicio_faturamento"
+                    )
+
+                if filtro_cliente_di:
+                    dados_di = dados_di.loc[
+                        dados_di["referencia_cliente"].astype(str).isin(filtro_cliente_di)
+                    ].copy()
+
+                if filtro_pibernat_di:
+                    dados_di = dados_di.loc[
+                        dados_di["referencia_pibernat"].astype(str).isin(filtro_pibernat_di)
+                    ].copy()
+
+                # ------------------------------------------
+                # MÉTRICA: DIAS ÚTEIS (presença da carga -> hoje)
+                # ------------------------------------------
+                hoje_di = pd.Timestamp.now(tz="America/Sao_Paulo").date()
+                datas_di = presenca_di.reindex(dados_di.index).dt.date
+
+                if not dados_di.empty:
+                    ano_min_di = min(min(datas_di).year, hoje_di.year)
+                    ano_max_di = max(max(datas_di).year, hoje_di.year)
+
+                    feriados_di = np.array(
+                        [
+                            np.datetime64(d, "D")
+                            for d in feriados_nacionais(ano_min_di, ano_max_di)
+                        ],
+                        dtype="datetime64[D]"
+                    )
+
+                    dias_di = np.busday_count(
+                        np.array(datas_di.tolist(), dtype="datetime64[D]"),
+                        np.datetime64(hoje_di, "D"),
+                        holidays=feriados_di
+                    )
+
+                    dados_di["Dias"] = pd.Series(
+                        dias_di, index=dados_di.index, dtype="int64"
+                    )
+                else:
+                    dados_di["Dias"] = pd.Series(
+                        dtype="int64", index=dados_di.index
+                    )
+
+                # ------------------------------------------
+                # MÉTRICA: FAROL
+                # ------------------------------------------
+                dados_di["Farol"] = "DENTRO DO PRAZO"
+                dados_di.loc[dados_di["Dias"] == 2, "Farol"] = "ATENÇÃO"
+                dados_di.loc[dados_di["Dias"] == 3, "Farol"] = "ALERTA"
+                dados_di.loc[dados_di["Dias"] > 3, "Farol"] = "ATRASO"
+
+                # ------------------------------------------
+                # GRÁFICO + QUANTIDADES
+                # ------------------------------------------
+                ordem_di = ["DENTRO DO PRAZO", "ATENÇÃO", "ALERTA", "ATRASO"]
+
+                cores_di = {
+                    "DENTRO DO PRAZO": "#22C55E",
+                    "ATENÇÃO": "#FACC15",
+                    "ALERTA": "#F97316",
+                    "ATRASO": "#EF0000"
+                }
+
+                icones_di = {
+                    "DENTRO DO PRAZO": "🟢",
+                    "ATENÇÃO": "🟡",
+                    "ALERTA": "🟠",
+                    "ATRASO": "🔴"
+                }
+
+                contagem_di = (
+                    dados_di["Farol"]
+                    .value_counts()
+                    .reindex(ordem_di, fill_value=0)
+                )
+                total_di = int(contagem_di.sum())
+
+                grafico_di, qtd_di, _ = st.columns([1.3, 1, 2])
+
+                with grafico_di:
+                    if total_di:
+                        ativos_di = contagem_di[contagem_di > 0]
+
+                        fig_di = go.Figure(
+                            go.Pie(
+                                labels=ativos_di.index.tolist(),
+                                values=ativos_di.values.tolist(),
+                                hole=0.6,
+                                sort=False,
+                                rotation=90,
+                                marker=dict(
+                                    colors=[cores_di[n] for n in ativos_di.index]
+                                ),
+                                textinfo="percent",
+                                textposition="auto",
+                                hovertemplate=(
+                                    "%{label}<br>Qtd: %{value}<br>"
+                                    "%{percent}<extra></extra>"
+                                )
+                            )
+                        )
+
+                        fig_di.update_layout(
+                            title=dict(
+                                text="<b>Percentual</b>",
+                                x=0.5,
+                                y=0.98,
+                                xanchor="center",
+                                yanchor="top",
+                                font=dict(size=14)
+                            ),
+                            showlegend=False,
+                            height=240,
+                            margin=dict(t=60, b=10, l=30, r=30),
+                            paper_bgcolor="rgba(0,0,0,0)",
+                            plot_bgcolor="rgba(0,0,0,0)"
+                        )
+
+                        st.plotly_chart(
+                            fig_di,
+                            use_container_width=True,
+                            key="grafico_conclusão_inicio_faturamento"
+                        )
+                    else:
+                        st.info("Nenhum registro de inicio do Faturamento  pendente encontrado.")
+
+                with qtd_di:
+                    st.markdown("**Qtd**")
+                    st.markdown(f"## {total_di}")
+
+                    for nome_di, qtd_farol_di in contagem_di.items():
+                        if qtd_farol_di:
+                            st.markdown(
+                                f"{icones_di[nome_di]} **{nome_di}: {qtd_farol_di}**"
+                            )
+
+                # ------------------------------------------
+                # TABELA DETALHADA
+                # ------------------------------------------
+                colunas_di = [
+                    "currentPhase",
+                    "referencia_cliente",
+                    "referencia_pibernat",
+                    "responsavel",
+                    "planta_do_importador",
+                    "categoria",
+                    "nome_do_exportador",
+                    "modal",
+                    "REALIZACAO_ST0003_CONCL_OPERAC_PROCESSO",
+                    "REALIZACAO_ST0004_PROCESSO_EM_FATURAMENTO",
+                    "Dias",
+                    "Farol",
+                    "obsDescricao"
+                ]
+
+                existentes_di = [c for c in colunas_di if c in dados_di.columns]
+
+                tabela_di = dados_di[existentes_di].copy().rename(columns={
+                    "currentPhase": "Status",
+                    "referencia_cliente": "Referência Cliente",
+                    "referencia_pibernat": "Referência Pibernat",
+                    "responsavel": "Responsável",
+                    "planta_do_importador": "Planta",
+                    "categoria": "Categoria",
+                    "nome_do_exportador": "Exportador",
+                    "modal": "Modal",
+                    "REALIZACAO_ST0003_CONCL_OPERAC_PROCESSO": "Data Conclusão Operacional",
+                    "REALIZACAO_ST0004_PROCESSO_EM_FATURAMENTO": "Data Processo em Faturamento",
+                    "obsDescricao": "Observação"
+                })
+
+                for coluna_di in ["Data Conclusão Operacional", "Data Processo em Faturamento"]:
+                    if coluna_di in tabela_di.columns:
+                        tabela_di[coluna_di] = (
+                            pd.to_datetime(
+                                tabela_di[coluna_di], errors="coerce", utc=True
+                            )
+                            .dt.tz_convert("America/Sao_Paulo")
+                            .dt.strftime("%d/%m/%Y")
+                            .fillna("")
+                        )
+
+                st.dataframe(
+                    tabela_di.style.map(estilizar_farol, subset=["Farol"]),
+                    use_container_width=True,
+                    hide_index=True
+                )  
+
+            # =============================================
+            # MEDIÇÃO - CONTROLE DE FATURAMENTO EFETIVO
+            # =============================================
+
+            st.markdown("### 📐 Medição: Controle de Faturamento Efetivo")
+            st.markdown("**⏱️ Instrução Prazo (dias úteis):**")
+            st.markdown(
+                "🟢 Até 1 dia = **Dentro do Prazo**  |  🟡 2 dias = **Atenção**  |  "
+                "🟠 3 dias = **Alerta**  |  🔴 Mais de 3 dias = **Atraso**"
+            )
+
+            # Parte de dados_transito, que já tem aplicados os filtros da aba
+            # (período de abertura, planta, categoria e responsável).
+            dados_di = dados_aduaneira.copy()
+
+            colunas_obrigatorias_di = [
+                "REALIZACAO_ST0004_PROCESSO_EM_FATURAMENTO", "REALIZACAO_ST0005_PROCESSO_FATURADO",
+            ]
+            faltantes_di = [
+                c for c in colunas_obrigatorias_di if c not in dados_di.columns
+            ]
+
+            if faltantes_di:
+                st.error("Colunas ausentes para esta medição: " + ", ".join(faltantes_di))
+
+            else:
+                # ------------------------------------------
+                # REGRAS FIXAS
+                # 1. Cancelamento vazio ou "0"
+                # 2. Excluir currentPhase = Conclusão
+                # 3. data_presenca_carga preenchida
+                # 4. data_registro_di_duimp vazia
+                # ------------------------------------------
+                cancelamento_di = (
+                    dados_di["cancelamento_de_processo"]
+                    .astype("string")
+                    .str.strip()
+                )
+
+                presenca_di = pd.to_datetime(
+                    dados_di["REALIZACAO_ST0004_PROCESSO_EM_FATURAMENTO"], errors="coerce", utc=True
+                ).dt.tz_convert("America/Sao_Paulo").dt.tz_localize(None)
+
+                # IS NULL no BigQuery: o campo não pode ter valor nenhum
+                registro_di = dados_di["REALIZACAO_ST0005_PROCESSO_FATURADO"]
+
+                mascara_di = (
+                    cancelamento_di.isin(["", "0"])
+                    & status_di.notna()
+                    & presenca_di.notna()
+                    & registro_di.isna()
+                ).fillna(False)
+
+                dados_di = dados_di.loc[mascara_di].copy()
+
+                # Os LEFT JOINs repetem o mesmo processo em várias linhas.
+                # Aqui conta-se 1 linha por processo.
+                if "documentId" in dados_di.columns:
+                    dados_di = dados_di.drop_duplicates(subset="documentId").copy()
+
+                presenca_di = presenca_di.loc[dados_di.index]
+
+                # ------------------------------------------
+                # FILTROS DE REFERÊNCIA
+                # ------------------------------------------
+                col_cliente_di, col_pibernat_di = st.columns(2)
+
+                with col_cliente_di:
+                    filtro_cliente_di = st.multiselect(
+                        "Referência Cliente",
+                        sorted(
+                            dados_di["referencia_cliente"]
+                            .dropna().astype(str).unique().tolist()
+                        ),
+                        placeholder="Selecione uma referência",
+                        key="filtro_cliente_conclusão_faturamento_efetivo"
+                    )
+
+                with col_pibernat_di:
+                    filtro_pibernat_di = st.multiselect(
+                        "Referência Pibernat",
+                        sorted(
+                            dados_di["referencia_pibernat"]
+                            .dropna().astype(str).unique().tolist()
+                        ),
+                        placeholder="Selecione uma referência",
+                        key="filtro_pibernat_conclusão_faturamento_efetivo"
+                    )
+
+                if filtro_cliente_di:
+                    dados_di = dados_di.loc[
+                        dados_di["referencia_cliente"].astype(str).isin(filtro_cliente_di)
+                    ].copy()
+
+                if filtro_pibernat_di:
+                    dados_di = dados_di.loc[
+                        dados_di["referencia_pibernat"].astype(str).isin(filtro_pibernat_di)
+                    ].copy()
+
+                # ------------------------------------------
+                # MÉTRICA: DIAS ÚTEIS (presença da carga -> hoje)
+                # ------------------------------------------
+                hoje_di = pd.Timestamp.now(tz="America/Sao_Paulo").date()
+                datas_di = presenca_di.reindex(dados_di.index).dt.date
+
+                if not dados_di.empty:
+                    ano_min_di = min(min(datas_di).year, hoje_di.year)
+                    ano_max_di = max(max(datas_di).year, hoje_di.year)
+
+                    feriados_di = np.array(
+                        [
+                            np.datetime64(d, "D")
+                            for d in feriados_nacionais(ano_min_di, ano_max_di)
+                        ],
+                        dtype="datetime64[D]"
+                    )
+
+                    dias_di = np.busday_count(
+                        np.array(datas_di.tolist(), dtype="datetime64[D]"),
+                        np.datetime64(hoje_di, "D"),
+                        holidays=feriados_di
+                    )
+
+                    dados_di["Dias"] = pd.Series(
+                        dias_di, index=dados_di.index, dtype="int64"
+                    )
+                else:
+                    dados_di["Dias"] = pd.Series(
+                        dtype="int64", index=dados_di.index
+                    )
+
+                # ------------------------------------------
+                # MÉTRICA: FAROL
+                # ------------------------------------------
+                dados_di["Farol"] = "DENTRO DO PRAZO"
+                dados_di.loc[dados_di["Dias"] == 2, "Farol"] = "ATENÇÃO"
+                dados_di.loc[dados_di["Dias"] == 3, "Farol"] = "ALERTA"
+                dados_di.loc[dados_di["Dias"] > 3, "Farol"] = "ATRASO"
+
+                # ------------------------------------------
+                # GRÁFICO + QUANTIDADES
+                # ------------------------------------------
+                ordem_di = ["DENTRO DO PRAZO", "ATENÇÃO", "ALERTA", "ATRASO"]
+
+                cores_di = {
+                    "DENTRO DO PRAZO": "#22C55E",
+                    "ATENÇÃO": "#FACC15",
+                    "ALERTA": "#F97316",
+                    "ATRASO": "#EF0000"
+                }
+
+                icones_di = {
+                    "DENTRO DO PRAZO": "🟢",
+                    "ATENÇÃO": "🟡",
+                    "ALERTA": "🟠",
+                    "ATRASO": "🔴"
+                }
+
+                contagem_di = (
+                    dados_di["Farol"]
+                    .value_counts()
+                    .reindex(ordem_di, fill_value=0)
+                )
+                total_di = int(contagem_di.sum())
+
+                grafico_di, qtd_di, _ = st.columns([1.3, 1, 2])
+
+                with grafico_di:
+                    if total_di:
+                        ativos_di = contagem_di[contagem_di > 0]
+
+                        fig_di = go.Figure(
+                            go.Pie(
+                                labels=ativos_di.index.tolist(),
+                                values=ativos_di.values.tolist(),
+                                hole=0.6,
+                                sort=False,
+                                rotation=90,
+                                marker=dict(
+                                    colors=[cores_di[n] for n in ativos_di.index]
+                                ),
+                                textinfo="percent",
+                                textposition="auto",
+                                hovertemplate=(
+                                    "%{label}<br>Qtd: %{value}<br>"
+                                    "%{percent}<extra></extra>"
+                                )
+                            )
+                        )
+
+                        fig_di.update_layout(
+                            title=dict(
+                                text="<b>Percentual</b>",
+                                x=0.5,
+                                y=0.98,
+                                xanchor="center",
+                                yanchor="top",
+                                font=dict(size=14)
+                            ),
+                            showlegend=False,
+                            height=240,
+                            margin=dict(t=60, b=10, l=30, r=30),
+                            paper_bgcolor="rgba(0,0,0,0)",
+                            plot_bgcolor="rgba(0,0,0,0)"
+                        )
+
+                        st.plotly_chart(
+                            fig_di,
+                            use_container_width=True,
+                            key="grafico_faturamento_efetivo"
+                        )
+                    else:
+                        st.info("Nenhum registro de Faturamento Efetivo pendente encontrado.")
+
+                with qtd_di:
+                    st.markdown("**Qtd**")
+                    st.markdown(f"## {total_di}")
+
+                    for nome_di, qtd_farol_di in contagem_di.items():
+                        if qtd_farol_di:
+                            st.markdown(
+                                f"{icones_di[nome_di]} **{nome_di}: {qtd_farol_di}**"
+                            )
+
+                # ------------------------------------------
+                # TABELA DETALHADA
+                # ------------------------------------------
+                colunas_di = [
+                    "currentPhase",
+                    "referencia_cliente",
+                    "referencia_pibernat",
+                    "responsavel",
+                    "planta_do_importador",
+                    "categoria",
+                    "nome_do_exportador",
+                    "modal",
+                    "REALIZACAO_ST0004_PROCESSO_EM_FATURAMENTO",
+                    "REALIZACAO_ST0005_PROCESSO_FATURADO",
+                    "Dias",
+                    "Farol",
+                    "obsDescricao"
+                ]
+
+                existentes_di = [c for c in colunas_di if c in dados_di.columns]
+
+                tabela_di = dados_di[existentes_di].copy().rename(columns={
+                    "currentPhase": "Status",
+                    "referencia_cliente": "Referência Cliente",
+                    "referencia_pibernat": "Referência Pibernat",
+                    "responsavel": "Responsável",
+                    "planta_do_importador": "Planta",
+                    "categoria": "Categoria",
+                    "nome_do_exportador": "Exportador",
+                    "modal": "Modal",
+                    "REALIZACAO_ST0004_PROCESSO_EM_FATURAMENTO": "Data Processo em Faturamento",
+                    "REALIZACAO_ST0005_PROCESSO_FATURADO": "Data Faturamento",                    
+                    "obsDescricao": "Observação"
+                })
+
+                for coluna_di in ["Data Processo em Faturamento", "Data Faturamento"]:
+                    if coluna_di in tabela_di.columns:
+                        tabela_di[coluna_di] = (
+                            pd.to_datetime(
+                                tabela_di[coluna_di], errors="coerce", utc=True
+                            )
+                            .dt.tz_convert("America/Sao_Paulo")
+                            .dt.strftime("%d/%m/%Y")
+                            .fillna("")
+                        )
+
+                st.dataframe(
+                    tabela_di.style.map(estilizar_farol, subset=["Farol"]),
+                    use_container_width=True,
+                    hide_index=True
+                )  
+                       
